@@ -411,7 +411,7 @@ public final class TaskCleanerViewModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let url = bridge.ensureConfigFileURL()
             await MainActor.run {
-                NSWorkspace.shared.open(url)
+                _ = NSWorkspace.shared.open(url)
             }
         }
     }

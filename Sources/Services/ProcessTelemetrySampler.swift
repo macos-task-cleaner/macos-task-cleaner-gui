@@ -122,7 +122,7 @@ public final class ProcessTelemetrySampler: TelemetrySampling, @unchecked Sendab
 
         // Only invoke `proc_pidpath` when `ps comm=` did not yield an absolute path.
         var fallbackPaths: [Int32: String] = [:]
-        var pathBuf = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
 
         for (pid, record) in records {
             if let cmd = record.commandPath, cmd.hasPrefix("/") {

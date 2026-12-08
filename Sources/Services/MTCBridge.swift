@@ -169,7 +169,7 @@ public final class MTCBridge: MTCBridgeServing, @unchecked Sendable {
             guard let self = self else { return }
             let targetURL = self.ensureConfigFileURL()
             await MainActor.run {
-                NSWorkspace.shared.open(targetURL)
+                _ = NSWorkspace.shared.open(targetURL)
             }
         }
     }
