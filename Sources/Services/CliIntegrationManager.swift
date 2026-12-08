@@ -1,131 +1,62 @@
 import Foundation
 import AppKit
+import UniformTypeIdentifiers
+import TaskCleanerCore
 
-public enum CliInstallLocation: String, CaseIterable, Identifiable {
-    case userLocalBin = "user_local_bin"
-    case systemUsrLocalBin = "system_usr_local_bin"
-
-    public var id: String { rawValue }
-
-    public var directoryURL: URL {
-        switch self {
-        case .userLocalBin:
-            return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
-        case .systemUsrLocalBin:
-            return URL(fileURLWithPath: "/usr/local/bin")
-        }
-    }
-
-    public var mtcSymlinkURL: URL {
-        directoryURL.appendingPathComponent("mtc")
-    }
-
-    public var taskcleanerSymlinkURL: URL {
-        directoryURL.appendingPathComponent("taskcleaner")
-    }
-}
-
-public enum CliStatus: Equatable {
-    case notInstalled
-    case installed(location: CliInstallLocation, destinationPath: String, isInPath: Bool)
-    case broken(location: CliInstallLocation, errorDescription: String)
-}
-
-public enum TerminalEmulator: String, CaseIterable, Identifiable {
-    case ghostty = "Ghostty"
-    case iterm2 = "iTerm2"
-    case warp = "Warp"
-    case alacritty = "Alacritty"
-    case kitty = "kitty"
-    case appleTerminal = "Terminal"
-
-    public var id: String { rawValue }
-
-    public var bundleIdentifier: String {
-        switch self {
-        case .ghostty: return "com.mitchellh.ghostty"
-        case .iterm2: return "com.googlecode.iterm2"
-        case .warp: return "dev.warp.Warp-Stable"
-        case .alacritty: return "org.alacritty"
-        case .kitty: return "net.kovidgoyal.kitty"
-        case .appleTerminal: return "com.apple.Terminal"
-        }
-    }
-
-    public var isInstalled: Bool {
-        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) != nil
-    }
-
-    public var isRunning: Bool {
-        return !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty
-    }
-
-    public var displayName: String {
-        switch self {
-        case .ghostty: return "Ghostty"
-        case .iterm2: return "iTerm2"
-        case .warp: return "Warp"
-        case .alacritty: return "Alacritty"
-        case .kitty: return "Kitty"
-        case .appleTerminal: return "Terminal"
-        }
-    }
-}
-
-public final class CliIntegrationManager {
+/// Manages companion `mtc` CLI symlink installation, PATH diagnostics, and safe terminal testing.
+public final class CliIntegrationManager: CliIntegrationServing, @unchecked Sendable {
     public static let shared = CliIntegrationManager()
 
-    private let preferredTerminalKey = "TaskCleaner_PreferredTerminal"
+    private let preferences: TaskCleanerPreferences
+    private let bridge: MTCBridgeServing
 
-    private init() {}
+    public init(
+        preferences: TaskCleanerPreferences = TaskCleanerPreferences(),
+        bridge: MTCBridgeServing = MTCBridge.shared
+    ) {
+        self.preferences = preferences
+        self.bridge = bridge
+    }
 
-    /// 获取系统中已安装的终端模拟器列表
     public var installedTerminals: [TerminalEmulator] {
         let all = TerminalEmulator.allCases.filter { $0.isInstalled }
         return all.isEmpty ? [.appleTerminal] : all
     }
 
-    /// 获取用户偏好或自动探测的最佳终端
     public var preferredTerminal: TerminalEmulator {
         get {
-            // 1. 用户手动设置的偏好
-            if let saved = UserDefaults.standard.string(forKey: preferredTerminalKey),
+            // 1. User's explicit preference
+            if let saved = preferences.preferredTerminalRawValue,
                let emulator = TerminalEmulator(rawValue: saved),
                emulator.isInstalled {
                 return emulator
             }
 
-            // 2. LaunchServices 默认关联感知 (检测用户是否将 .command 或终端脚本默认关联到某个终端)
-            let tempCommandUrl = URL(fileURLWithPath: "/tmp/detect_term.command")
-            if let handlerUrl = NSWorkspace.shared.urlForApplication(toOpen: tempCommandUrl),
+            // 2. LaunchServices default handler for `.command` shell scripts (no dummy `/tmp` file)
+            if let commandType = UTType(filenameExtension: "command"),
+               let handlerUrl = NSWorkspace.shared.urlForApplication(toOpen: commandType),
                let bundle = Bundle(url: handlerUrl),
                let bundleId = bundle.bundleIdentifier {
-                for emulator in TerminalEmulator.allCases {
-                    if emulator.bundleIdentifier == bundleId && emulator.isInstalled {
-                        return emulator
-                    }
-                }
-            }
-
-            // 3. 运行态感知：检测当前是否已有特定第三方终端正在运行
-            for emulator in installedTerminals {
-                if emulator.isRunning && emulator != .appleTerminal {
+                for emulator in TerminalEmulator.allCases where emulator.bundleIdentifier == bundleId && emulator.isInstalled {
                     return emulator
                 }
             }
 
-            // 3. 优先级探测（优先现代第三方终端：Ghostty -> iTerm2 -> Warp -> Alacritty -> Kitty -> Terminal）
+            // 3. Running third-party terminal emulator
+            for emulator in installedTerminals where emulator.isRunning && emulator != .appleTerminal {
+                return emulator
+            }
+
+            // 4. Priority fallback
             let priorityOrder: [TerminalEmulator] = [.ghostty, .iterm2, .warp, .alacritty, .kitty, .appleTerminal]
-            for emulator in priorityOrder {
-                if emulator.isInstalled {
-                    return emulator
-                }
+            for emulator in priorityOrder where emulator.isInstalled {
+                return emulator
             }
 
             return .appleTerminal
         }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: preferredTerminalKey)
+            preferences.preferredTerminalRawValue = newValue.rawValue
         }
     }
 
@@ -133,79 +64,90 @@ public final class CliIntegrationManager {
         self.preferredTerminal = emulator
     }
 
-    /// 检测当前系统 PATH 中是否能直接寻址到指定的目录
+    /// Checks whether `location.directoryURL` is actively exported in process `PATH` or user shell profiles.
     public func isLocationInPath(_ location: CliInstallLocation) -> Bool {
         let dirPath = location.directoryURL.path
         let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let parts = envPath.split(separator: ":").map { String($0) }
-        if parts.contains(dirPath) {
+        let pathEntries = envPath.split(separator: ":").map { entry -> String in
+            var s = String(entry)
+            while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+            return s
+        }
+        if pathEntries.contains(dirPath) {
             return true
         }
 
-        // 进一步检查 ~/.zshrc 或 ~/.bash_profile
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let zshrc = "\(home)/.zshrc"
-        if let content = try? String(contentsOfFile: zshrc, encoding: .utf8) {
-            if content.contains(".local/bin") {
+        let shellProfiles = [
+            "\(home)/.zshrc",
+            "\(home)/.zprofile",
+            "\(home)/.bash_profile",
+            "\(home)/.bashrc",
+            "\(home)/.profile"
+        ]
+        for profilePath in shellProfiles {
+            if let content = try? String(contentsOfFile: profilePath, encoding: .utf8),
+               ShellAndScriptEscaping.shellRcContainsPath(content, directoryPath: dirPath, homePath: home) {
                 return true
             }
         }
         return false
     }
 
-    /// 判定目标目录当前用户是否拥有写入权限
     public func isLocationWritable(_ location: CliInstallLocation) -> Bool {
         let fileManager = FileManager.default
         let path = location.directoryURL.path
         if fileManager.fileExists(atPath: path) {
             return fileManager.isWritableFile(atPath: path)
         }
-        // 如果目录尚不存在，检测其父目录写入权限
         let parent = location.directoryURL.deletingLastPathComponent().path
         return fileManager.isWritableFile(atPath: parent)
     }
 
-    /// 定位当前应用内嵌或本地已编译的 mtc 二进制引擎实体
+    /// Locates the bundled or locally compiled `mtc` binary entity (excluding symlinks we manage).
     public func locateEmbeddedMtcBinary() -> String? {
         let fileManager = FileManager.default
 
-        // 1. 当前运行 App 包内 Bundle 内部 (如打包后运行)
+        // 1. Embedded binary inside currently running `.app` bundle
         let bundleInternal = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/mtc").path
         if fileManager.isExecutableFile(atPath: bundleInternal) {
             return bundleInternal
         }
 
-        // 2. 标准 /Applications/TaskCleaner.app 安装包内
+        // 2. Standard `/Applications/TaskCleaner.app` install bundle
         let standardApp = "/Applications/TaskCleaner.app/Contents/MacOS/mtc"
         if fileManager.isExecutableFile(atPath: standardApp) {
             return standardApp
         }
 
-        // 3. 项目相对构建目录 (针对本地开发环境)
-        let parentDir = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
+        // 3. Sibling workspace relative CLI build (for local development environments)
+        let workspaceParent = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .path
         let localCliBuilds = [
-            "\(parentDir)/macos-task-cleaner-cli/target/release/mtc",
-            "\(parentDir)/macos-task-cleaner-cli/dist/arm64/mtc",
-            "/Users/don/work/git/macos-task-cleaner-cli/target/release/mtc"
+            "\(workspaceParent)/macos-task-cleaner-cli/target/release/mtc",
+            "\(workspaceParent)/macos-task-cleaner-cli/dist/universal/mtc",
+            "\(workspaceParent)/macos-task-cleaner-cli/dist/arm64/mtc"
         ]
-        for candidate in localCliBuilds {
-            if fileManager.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
+        for candidate in localCliBuilds where fileManager.isExecutableFile(atPath: candidate) {
+            return candidate
         }
 
-        // 4. MTCBridge 扫描
-        if let found = MTCBridge.shared.findMTCBinary() {
-            // 排除自身软链接路径，避免循环引用
-            if !found.hasSuffix("/.local/bin/mtc") && !found.hasSuffix("/usr/local/bin/mtc") {
-                return found
+        // 4. Bridge discovery (excluding managed symlink paths to prevent symlink loops)
+        if let found = bridge.findMTCBinary() {
+            let resolved = URL(fileURLWithPath: found).resolvingSymlinksInPath().path
+            let managedPaths = Set(CliInstallLocation.allCases.flatMap {
+                [$0.mtcSymlinkURL.path, $0.taskcleanerSymlinkURL.path]
+            })
+            if !managedPaths.contains(found) && !managedPaths.contains(resolved) {
+                return resolved
             }
         }
 
         return nil
     }
 
-    /// 检测当前 mtc 命令行工具的安装与软链接健康状态
     public func detectCliStatus() -> CliStatus {
         let fileManager = FileManager.default
 
@@ -213,19 +155,17 @@ public final class CliIntegrationManager {
             let mtcSymlink = location.mtcSymlinkURL.path
             var isDir: ObjCBool = false
             let exists = fileManager.fileExists(atPath: mtcSymlink, isDirectory: &isDir)
-
             let isSymlink = (try? fileManager.destinationOfSymbolicLink(atPath: mtcSymlink)) != nil
 
             if exists || isSymlink {
                 do {
                     let dest = try fileManager.destinationOfSymbolicLink(atPath: mtcSymlink)
-                    // 解析真实路径
                     let resolvedUrl = URL(fileURLWithPath: dest, relativeTo: location.directoryURL).standardized
                     if fileManager.isExecutableFile(atPath: resolvedUrl.path) {
                         let inPath = isLocationInPath(location)
                         return .installed(location: location, destinationPath: resolvedUrl.path, isInPath: inPath)
                     } else {
-                        return .broken(location: location, errorDescription: "目标实体二进制不存在或不可执行: \(resolvedUrl.path)")
+                        return .broken(location: location, errorDescription: "Target binary missing or not executable: \(resolvedUrl.path)")
                     }
                 } catch {
                     if fileManager.isExecutableFile(atPath: mtcSymlink) {
@@ -240,14 +180,13 @@ public final class CliIntegrationManager {
         return .notInstalled
     }
 
-    /// 创建或重设 mtc 及 taskcleaner 软链接
     @discardableResult
     public func installSymlink(to location: CliInstallLocation) throws -> (symlinkPath: String, isInPath: Bool) {
         guard let sourceBinary = locateEmbeddedMtcBinary() else {
             throw NSError(
                 domain: "TaskCleanerCLI",
                 code: 404,
-                userInfo: [NSLocalizedDescriptionKey: "未找到内置 mtc 引擎可执行文件，请确认应用安装完整。"]
+                userInfo: [NSLocalizedDescriptionKey: "Bundled mtc engine executable not found. Please verify app installation."]
             )
         }
 
@@ -262,16 +201,16 @@ public final class CliIntegrationManager {
         for target in targets {
             let path = target.path
             if fileManager.fileExists(atPath: path) || (try? fileManager.destinationOfSymbolicLink(atPath: path)) != nil {
-                try? fileManager.removeItem(at: target)
+                try fileManager.removeItem(at: target)
             }
             try fileManager.createSymbolicLink(at: target, withDestinationURL: URL(fileURLWithPath: sourceBinary))
         }
 
+        bridge.invalidateBinaryCache()
         let inPath = isLocationInPath(location)
         return (location.mtcSymlinkURL.path, inPath)
     }
 
-    /// 从系统中移除已创建的软链接
     public func uninstallSymlinks() throws {
         let fileManager = FileManager.default
         for location in CliInstallLocation.allCases {
@@ -282,46 +221,61 @@ public final class CliIntegrationManager {
                 }
             }
         }
+        bridge.invalidateBinaryCache()
     }
 
-    /// 将目录导出配置追加写入 ~/.zshrc
     public func appendPathToZshrcIfNeeded(location: CliInstallLocation) -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let zshrcPath = "\(home)/.zshrc"
-        let exportLine = "\n# Task Cleaner CLI\nexport PATH=\"\(location.directoryURL.path):$PATH\"\n"
+        let zshrcURL = URL(fileURLWithPath: "\(home)/.zshrc")
+        let dirPath = location.directoryURL.path
 
-        if FileManager.default.fileExists(atPath: zshrcPath) {
-            if let content = try? String(contentsOfFile: zshrcPath, encoding: .utf8),
-               content.contains(location.directoryURL.path) {
+        if FileManager.default.fileExists(atPath: zshrcURL.path) {
+            let existingContent = try? String(contentsOf: zshrcURL, encoding: .utf8)
+            if let existing = existingContent,
+               ShellAndScriptEscaping.shellRcContainsPath(existing, directoryPath: dirPath, homePath: home) {
                 return true
             }
-            if let handle = FileHandle(forWritingAtPath: zshrcPath) {
+            let block = ShellAndScriptEscaping.formatPathExportBlock(
+                directoryPath: dirPath,
+                homePath: home,
+                existingContent: existingContent
+            )
+            guard let data = block.data(using: .utf8) else { return false }
+            do {
+                let handle = try FileHandle(forWritingTo: zshrcURL)
                 defer { try? handle.close() }
-                handle.seekToEndOfFile()
-                if let data = exportLine.data(using: .utf8) {
-                    handle.write(data)
-                    return true
-                }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+                return true
+            } catch {
+                return false
             }
         } else {
-            try? exportLine.write(toFile: zshrcPath, atomically: true, encoding: .utf8)
-            return true
+            let block = ShellAndScriptEscaping.formatPathExportBlock(
+                directoryPath: dirPath,
+                homePath: home,
+                existingContent: nil
+            )
+            do {
+                try block.write(to: zshrcURL, atomically: true, encoding: .utf8)
+                return true
+            } catch {
+                return false
+            }
         }
-        return false
     }
 
-    /// 在指定的终端模拟器（默认 preferredTerminal）中执行命令测试
     public func testInTerminal(command: String = "mtc --help", emulator: TerminalEmulator? = nil) {
         let target = emulator ?? self.preferredTerminal
+        let escapedAppleScript = ShellAndScriptEscaping.escapeAppleScriptString(command)
 
         switch target {
         case .ghostty:
-            // Ghostty 原生 AppleScript 支持，启动新窗口并注入命令与回车
             let script = """
             tell application "Ghostty"
                 activate
                 set cfg to (new surface configuration)
-                set initial input of cfg to "\(command)\\n"
+                set initial input of cfg to "\(escapedAppleScript)\\n"
                 new window with configuration cfg
             end tell
             """
@@ -330,11 +284,9 @@ public final class CliIntegrationManager {
                 appleScript.executeAndReturnError(&scriptError)
             }
             if scriptError != nil {
-                // 回退到 open 传参方式
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                process.arguments = ["-na", "Ghostty.app", "--args", "-e", "zsh", "-c", "\(command); exec zsh"]
-                try? process.run()
+                launchTerminalProcess(
+                    arguments: ["-na", "Ghostty.app", "--args", "-e", "zsh", "-c", "eval \"$1\"; exec zsh", "_", command]
+                )
             }
 
         case .iterm2:
@@ -343,7 +295,7 @@ public final class CliIntegrationManager {
                 activate
                 set newWindow to (create window with default profile)
                 tell current session of newWindow
-                    write text "\(command)"
+                    write text "\(escapedAppleScript)"
                 end tell
             end tell
             """
@@ -356,7 +308,7 @@ public final class CliIntegrationManager {
             let script = """
             tell application "Terminal"
                 activate
-                do script "\(command)"
+                do script "\(escapedAppleScript)"
             end tell
             """
             if let appleScript = NSAppleScript(source: script) {
@@ -365,15 +317,12 @@ public final class CliIntegrationManager {
             }
 
         case .warp, .alacritty, .kitty:
-            let appName = target.rawValue
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            process.arguments = ["-a", appName, "--args", "-e", "zsh", "-c", "\(command); exec zsh"]
-            try? process.run()
+            launchTerminalProcess(
+                arguments: ["-a", target.rawValue, "--args", "-e", "zsh", "-c", "eval \"$1\"; exec zsh", "_", command]
+            )
         }
     }
 
-    /// 在访达中定位并选中软链接
     public func revealInFinder(location: CliInstallLocation) {
         let target = location.mtcSymlinkURL
         if FileManager.default.fileExists(atPath: target.path) || (try? FileManager.default.destinationOfSymbolicLink(atPath: target.path)) != nil {
@@ -381,5 +330,12 @@ public final class CliIntegrationManager {
         } else {
             NSWorkspace.shared.open(location.directoryURL)
         }
+    }
+
+    private func launchTerminalProcess(arguments: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = arguments
+        try? process.run()
     }
 }

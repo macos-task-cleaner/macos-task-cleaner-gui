@@ -67,14 +67,24 @@ locate_gui_binary() {
 find_mtc_binary() {
     local target_arch="$1"
     local cli_dir="$DIR/../macos-task-cleaner-cli"
-    local core_dir="$DIR/../macos-task-cleaner"
+    local core_dir="$DIR/../macos-task-cleaner-core"
+    if [ ! -d "$core_dir" ] && [ -d "$DIR/../macos-task-cleaner" ]; then
+        core_dir="$DIR/../macos-task-cleaner"
+    fi
     local candidate=""
 
-    # 自动增量同步编译本地 release mtc (若源码有更新)
+    # 自动增量同步编译本地 release mtc (若 core 或 cli 任一 Rust 源码有更新)
     if [ -d "$cli_dir" ] && command -v cargo >/dev/null 2>&1; then
-        if [ ! -f "$cli_dir/target/release/mtc" ] || \
-           [ "$core_dir/src/app.rs" -nt "$cli_dir/target/release/mtc" ] || \
-           [ "$cli_dir/src/main.rs" -nt "$cli_dir/target/release/mtc" ]; then
+        local mtc_rel="$cli_dir/target/release/mtc"
+        local needs_rebuild=false
+        if [ ! -f "$mtc_rel" ]; then
+            needs_rebuild=true
+        elif [ -d "$core_dir/src" ] && [ -n "$(find "$core_dir/src" -name '*.rs' -newer "$mtc_rel" -print -quit 2>/dev/null)" ]; then
+            needs_rebuild=true
+        elif [ -d "$cli_dir/src" ] && [ -n "$(find "$cli_dir/src" -name '*.rs' -newer "$mtc_rel" -print -quit 2>/dev/null)" ]; then
+            needs_rebuild=true
+        fi
+        if [ "$needs_rebuild" = true ]; then
             echo "[CLI] 正在同步编译最新 mtc 引擎..."
             (cd "$cli_dir" && cargo build --release)
         fi
@@ -160,6 +170,8 @@ assemble_bundle() {
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>100</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key>
@@ -384,12 +396,15 @@ build_universal() {
     package_zip "universal" "$DIR/build/universal/TaskCleaner.app"
     package_dmg "universal" "$DIR/build/universal/TaskCleaner.app"
 
-    # 同步兼容旧名称 TaskCleaner-macOS.zip 与 TaskCleaner-macOS.dmg
-    cp "$DIR/build/TaskCleaner-macOS-universal.zip" "$DIR/build/TaskCleaner-macOS.zip"
-    shasum -a 256 "$DIR/build/TaskCleaner-macOS.zip" > "$DIR/build/TaskCleaner-macOS.zip.sha256"
+    # 同步兼容旧名称 TaskCleaner-macOS.zip 与 TaskCleaner-macOS.dmg (写入相对文件名以兼容 shasum -c)
+    (
+        cd "$DIR/build"
+        cp "TaskCleaner-macOS-universal.zip" "TaskCleaner-macOS.zip"
+        shasum -a 256 "TaskCleaner-macOS.zip" > "TaskCleaner-macOS.zip.sha256"
 
-    cp "$DIR/build/TaskCleaner-macOS-universal.dmg" "$DIR/build/TaskCleaner-macOS.dmg"
-    shasum -a 256 "$DIR/build/TaskCleaner-macOS.dmg" > "$DIR/build/TaskCleaner-macOS.dmg.sha256"
+        cp "TaskCleaner-macOS-universal.dmg" "TaskCleaner-macOS.dmg"
+        shasum -a 256 "TaskCleaner-macOS.dmg" > "TaskCleaner-macOS.dmg.sha256"
+    )
 }
 
 build_native() {
