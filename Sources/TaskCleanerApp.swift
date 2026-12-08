@@ -1,26 +1,24 @@
 import SwiftUI
 import AppKit
 
+/// Native macOS template status bar icon generator (solid pill with punched transparent X).
 public enum TrayIconHelper {
-    /// 绘制 macOS 系统级原生托盘图标：白色药丸形状，正中央镂空透明 X 符号
     public static let pillXIcon: NSImage = {
         let width: CGFloat = 23.0
         let height: CGFloat = 13.5
         let canvasHeight: CGFloat = 18.0
 
-        let img = NSImage(size: NSSize(width: width, height: canvasHeight), flipped: false) { rect in
+        let img = NSImage(size: NSSize(width: width, height: canvasHeight), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
 
             let pillY = (canvasHeight - height) / 2.0
             let pillRect = NSRect(x: 0, y: pillY, width: width, height: height)
             let radius = height / 2.0
 
-            // 1. 绘制实心药丸形状 (系统菜单栏标准模板底色)
             let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
             NSColor.black.setFill()
             pillPath.fill()
 
-            // 2. 居中镂空透明 X 字符 (通过 Clear 混合模式直接擦除像素)
             ctx.setBlendMode(.clear)
             let centerX = pillRect.midX
             let centerY = pillRect.midY
@@ -48,13 +46,78 @@ public enum TrayIconHelper {
     }()
 }
 
+/// Application composition root wiring services and ViewModels through acyclic callbacks
+/// (eliminating circular static singleton cross-references).
+@MainActor
+final class AppContainer: ObservableObject {
+    let viewModel: TaskCleanerViewModel
+    let i18n: I18n
+    let launchManager: LaunchAtLoginManager
+    let shortcutManager: GlobalShortcutManager
+    let accessibilityManager: AccessibilityManager
+
+    init() {
+        self.i18n = .shared
+        self.launchManager = .shared
+        self.shortcutManager = .shared
+        self.accessibilityManager = .shared
+        self.viewModel = TaskCleanerViewModel()
+
+        wireCrossServiceHooks()
+    }
+
+    private func wireCrossServiceHooks() {
+        let vm = self.viewModel
+        let i18n = self.i18n
+        let accessibility = self.accessibilityManager
+        let shortcuts = self.shortcutManager
+
+        accessibility.onTrustGranted = { [weak shortcuts, weak vm, weak i18n] in
+            shortcuts?.registerCurrentShortcut()
+            if let i18n = i18n {
+                vm?.showTransientStatus(i18n.t(.status_accessibility_granted), duration: 2.5)
+            }
+        }
+
+        shortcuts.onHotKeyTriggered = { [weak vm] in
+            vm?.triggerGlobalShortcutClean()
+        }
+
+        shortcuts.onShortcutActivated = { [weak accessibility] in
+            accessibility?.resetDismissal()
+        }
+
+        shortcuts.onShortcutBound = { [weak vm, weak i18n] display in
+            if let i18n = i18n {
+                vm?.showTransientStatus(i18n.format(.status_shortcut_bound, display), duration: 2.0)
+            }
+        }
+
+        shortcuts.onShortcutDisabled = { [weak vm, weak i18n] in
+            if let i18n = i18n {
+                vm?.showTransientStatus(i18n.t(.status_shortcut_disabled), duration: 2.0)
+            }
+        }
+
+        shortcuts.onShortcutRegistrationFailed = { [weak vm] status in
+            vm?.showTransientStatus("Shortcut conflict (OSStatus \(status))", duration: 3.0)
+        }
+    }
+}
+
 @main
 struct TaskCleanerApp: App {
-    @StateObject private var viewModel = TaskCleanerViewModel()
+    @StateObject private var container = AppContainer()
 
     var body: some Scene {
         MenuBarExtra {
-            TaskCleanerMenuView(viewModel: viewModel)
+            TaskCleanerMenuView(
+                viewModel: container.viewModel,
+                i18n: container.i18n,
+                launchManager: container.launchManager,
+                shortcutManager: container.shortcutManager,
+                accessibilityManager: container.accessibilityManager
+            )
         } label: {
             Image(nsImage: TrayIconHelper.pillXIcon)
         }

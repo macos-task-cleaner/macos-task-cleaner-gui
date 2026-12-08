@@ -19,20 +19,27 @@ This document defines the architectural conventions, engineering rules, and hard
 
 ---
 
-## 2. Architecture Overview
+## 2. Architecture Overview (v2 Acyclic Layered Architecture)
 
-`TaskCleaner.app` is a lightweight macOS menu bar utility built using Swift 5.9+ and SwiftUI, integrated with AppKit.
+`TaskCleaner.app` is a lightweight macOS menu bar utility built using Swift 5.9+ and SwiftUI, integrated with AppKit, organized into a strictly acyclic 3-target SwiftPM package (`Package.swift`):
 
-* `Sources/TaskCleanerApp.swift`: App lifecycle and `MenuBarExtra` declaration with `.menuBarExtraStyle(.window)`.
-* `Sources/TaskCleanerMenuView.swift`: Main SwiftUI popover panel, dynamic list sections, action cards, and footer toolbar.
-* `Sources/TaskCleanerViewModel.swift`: State machine, live workspace observers, and async process termination dispatch.
-* `Sources/MTCBridge.swift`: Communication bridge invoking the `mtc` Rust core engine and parsing JSON summaries.
-* `Sources/LiquidGlassComponents.swift`: Native macOS visual effect wrappers (`VisualEffectBackground`, `SystemCard`, `SystemBadge`, `WindowAutoResizer`).
-* `Sources/LaunchAtLoginManager.swift`: Modern macOS 13+ `SMAppService` launch-at-login integration and first-run coordinator.
-* `Sources/CliIntegrationManager.swift`: Automated CLI installation, symlink health detection, terminal test execution, and shell PATH integration.
-* `Sources/ProcessTelemetrySampler.swift`: Real-time AppKit/CoreGraphics process telemetry sampler for memory, CPU usage, and on-screen window counts.
-* `Sources/I18n.swift`: 24-language internationalization dictionary and runtime locale resolution.
-* `scripts/build_app.sh`: Automated compilation, resource generation, and DMG disk image packaging.
+### Layer 0-2: Pure Domain, Telemetry & Infrastructure (`Modules/TaskCleanerCore` -> `TaskCleanerCore` library)
+* `Modules/TaskCleanerCore/Domain/`: Pure `Sendable` models (`ProcessModels.swift`), deterministic tie-breaking `ProcessSorter.swift`, and platform-independent `ShortcutModels.swift` (`ShortcutBinding`, `ShortcutModifierMask`, `KeyCodeCatalog`).
+* `Modules/TaskCleanerCore/Telemetry/`: `AppTelemetry.swift` (`TelemetryCalculator`) and `ProcessTreeAggregator.swift` (locale-resilient `/bin/ps` parser, longest-prefix `.app` bundle attribution, memoized $O(N)$ PPID lineage resolution).
+* `Modules/TaskCleanerCore/Infrastructure/`: Deadlock-free `SubprocessRunner.swift` (concurrent pipe draining + timeout), unified `ConfigPathResolver.swift`, `ShellAndScriptEscaping.swift` (AppleScript/POSIX escaping + exact shell RC PATH inspector), and protocol-backed `PreferencesStore.swift`.
+* `Modules/TaskCleanerCore/Ports/`: Acyclic service protocols (`ServicePorts.swift`) decoupling ViewModels from macOS concrete services.
+
+### Layer 3-4: macOS AppKit / SwiftUI Application (`Sources/` -> `TaskCleanerGUI` executable)
+* `Sources/TaskCleanerApp.swift`: Composition root (`AppContainer`), `TrayIconHelper`, and `MenuBarExtra` declaration with `.menuBarExtraStyle(.window)`.
+* `Sources/Models.swift`: `@_exported import TaskCleanerCore` plus AppKit/I18n view helper extensions.
+* `Sources/Services/`: Platform adapters (`MTCBridge.swift`, `ProcessTelemetrySampler.swift`, `CliIntegrationManager.swift`, `AccessibilityManager.swift`, `GlobalShortcutManager.swift`, `LaunchAtLoginManager.swift`, `AppDisplayNameResolver.swift`, `AppIconCache.swift`).
+* `Sources/ViewModels/`: State coordinators (`TaskCleanerViewModel.swift` with single-flight generation-gated refresh & cached sorted projections; `ShortcutRecorderViewModel.swift`).
+* `Sources/Views/`: Modular SwiftUI popover (`TaskCleanerMenuView.swift`), `ShortcutRecorderView.swift` (`NSWindowDelegate` leak-free panel), and `Components/` (`LiquidGlassComponents.swift`, `HeaderBarView.swift`, `PromptBannersView.swift`, `ActionSummaryCardView.swift`, `SegmentedTabBarView.swift`, `ProcessListView.swift`, `ProcessRowView.swift`, `FooterSettingsBarView.swift`).
+* `Sources/I18n.swift`: 24-language internationalization dictionary and runtime locale resolution (kept at root path for script compatibility).
+
+### Verification & Packaging
+* `Tests/TaskCleanerCoreTests/`: XCTest unit and pipe-deadlock integration test suite executed automatically in CI (`swift test --parallel`).
+* `scripts/build_app.sh`: Automated compilation, incremental Rust engine rebuild detection, App Bundle assembly, and DMG/ZIP disk image packaging.
 
 ---
 
@@ -117,7 +124,22 @@ This document defines the architectural conventions, engineering rules, and hard
 * **Rule**:
   * Conform all process entry models to `ProcessSortableEntry` and use `AppIconCache.shared` (`NSCache<NSString, NSImage>`) plus static template assets (`RowIconAssets.verticalEllipsis`).
   * Route all temporary status feedback through `TaskCleanerViewModel.showTransientStatus(_:duration:)`, which cancels any in-flight `statusDismissTask` before scheduling a new dismissal.
-  * In `AccessibilityManager`, automatically stop `pollTimer` and `burstTimer` once `isTrusted == true`, relying on `com.apple.accessibility.api` notifications and window-key checks to re-verify trust.
+  * In `AccessibilityManager`, automatically stop ambient and burst polling tasks once `isTrusted == true`, relying on `com.apple.accessibility.api` notifications and window-key checks to re-verify trust.
+
+### K. Subprocess Pipe Deadlock, Locale-Resilient Telemetry & Concurrency Hardening (v2 Audit)
+* **Problems**:
+  1. Calling `process.waitUntilExit()` before draining `Pipe.fileHandleForReading` in `MTCBridge` deadlocks whenever `mtc --json` exceeds the 16-64 KB macOS pipe buffer.
+  2. Parsing `/bin/ps` `%cpu` without forcing `LC_ALL=C` / `LC_NUMERIC=C` silently drops every process row on European macOS locales that emit comma decimals (`14,5`).
+  3. Calling `proc_pidpath` across all ~600 system processes on every 2s tick wastes syscalls and fails with `EPERM` on UID 0 VM helpers, whereas setuid `/bin/ps -ax -o pid=,ppid=,rss=,%cpu=,comm=` captures root executable paths directly.
+  4. Untracked overlapping `refresh()` tasks and un-debounced `NSWorkspace` activation notifications can complete out of order and overwrite newer UI state; uncached `sortedTargets`/`sortedProtected` re-sort on every hover redraw.
+  5. Closing `ShortcutRecorderWindowController` via the titlebar close button without `NSWindowDelegate.windowWillClose` leaves a leaked `NSEvent` local monitor active.
+  6. Unescaped AppleScript string interpolation in `CliIntegrationManager` risks script injection, and checking `.local/bin` inside `~/.zshrc` for all `CliInstallLocation` values misreports `/usr/local/bin` PATH status.
+* **Rules**:
+  * Route all subprocess invocations through `TaskCleanerCore.SubprocessRunner` (concurrent stdout/stderr draining + bounded timeout + PID guard `pid > 1 && pid != getpid()`).
+  * Always pass `SubprocessRunner.posixLocaleEnvironment()` to `/bin/ps` and route parsing/aggregation through `ProcessTreeAggregator` (which also accepts comma decimals, deduplicates foreground PIDs, requires `.app/` path boundaries, and memoizes PPID walks).
+  * Pre-capture `NSRunningApplication.bundleURL?.path` on `@MainActor` before hopping to background tasks, prewarm `AppDisplayNameResolver` off-main, gate `TaskCleanerViewModel.refresh` with monotonic `refreshGeneration`, separate `isRefreshing` from `isMutating`, and cache sorted arrays.
+  * Escape all AppleScript/shell inputs via `ShellAndScriptEscaping`, inspect shell profiles for the exact target directory (ignoring comments), and always invalidate `MTCBridge` binary cache after symlink install/uninstall.
+  * Always conform `ShortcutRecorderWindowController` to `NSWindowDelegate` and stop local `NSEvent` monitors in `windowWillClose`.
 
 ---
 

@@ -39,6 +39,14 @@ jobs:
           repository: macos-task-cleaner/macos-task-cleaner-cli
           path: macos-task-cleaner-cli
 
+      - name: Verify 24-Language I18n Coverage
+        working-directory: macos-task-cleaner-gui
+        run: python3 scripts/verify_i18n.py
+
+      - name: Run Swift Core Unit & Integration Tests
+        working-directory: macos-task-cleaner-gui
+        run: swift test --parallel
+
       - name: Verify Swift Package Build
         working-directory: macos-task-cleaner-gui
         run: swift build
