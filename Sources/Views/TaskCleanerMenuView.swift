@@ -81,7 +81,7 @@ public struct TaskCleanerMenuView: View {
 
     /// Maintains rigid 460pt total popover geometry regardless of active onboarding banners.
     private func computeListHeight(showLaunchPrompt: Bool, showAccessibilityPrompt: Bool) -> CGFloat {
-        var height: CGFloat = 230.0
+        var height: CGFloat = 266.0
         if showLaunchPrompt {
             height -= 65.0
         }

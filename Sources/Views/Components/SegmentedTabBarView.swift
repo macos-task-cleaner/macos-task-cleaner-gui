@@ -1,10 +1,11 @@
 import SwiftUI
 import AppKit
 
-/// Three-way segmented tab switcher (To Clean / Protected / All Active) with native blue highlight pill.
+/// Three-way segmented tab switcher (To Clean / Protected / All Active) with frosted white glass highlight pill.
 struct SegmentedTabBarView: View {
     @ObservedObject var viewModel: TaskCleanerViewModel
     @ObservedObject var i18n: I18n
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 3) {
@@ -36,6 +37,10 @@ struct SegmentedTabBarView: View {
 
     private func segmentTabButton(title: String, count: Int, tab: CleanerTab) -> some View {
         let isSelected = viewModel.selectedTab == tab
+        let isDark = colorScheme == .dark
+        let selectedForeground: Color = isDark ? Color.white.opacity(0.95) : Color.primary
+        let selectedBadgeFill: Color = isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.07)
+
         return Button(action: {
             withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
                 viewModel.selectedTab = tab
@@ -51,18 +56,39 @@ struct SegmentedTabBarView: View {
                     .padding(.vertical, 1)
                     .background(
                         Capsule()
-                            .fill(isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08))
+                            .fill(isSelected ? selectedBadgeFill : Color.primary.opacity(0.07))
                     )
             }
-            .foregroundStyle(isSelected ? Color.white : Color.secondary)
+            .foregroundStyle(isSelected ? selectedForeground : Color.secondary)
             .frame(maxWidth: .infinity)
             .frame(height: 25)
             .background(
                 Group {
                     if isSelected {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(nsColor: .systemBlue))
-                            .shadow(color: Color.blue.opacity(0.25), radius: 2, x: 0, y: 1)
+                            .fill(
+                                LinearGradient(
+                                    colors: isDark
+                                        ? [Color.white.opacity(0.20), Color.white.opacity(0.12)]
+                                        : [Color.white.opacity(0.96), Color.white.opacity(0.84)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(
+                                        LinearGradient(
+                                            colors: isDark
+                                                ? [Color.white.opacity(0.30), Color.white.opacity(0.10)]
+                                                : [Color.black.opacity(0.06), Color.black.opacity(0.10)],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        ),
+                                        lineWidth: 0.5
+                                    )
+                            )
+                            .shadow(color: Color.black.opacity(isDark ? 0.22 : 0.08), radius: 1.5, x: 0, y: 0.5)
                     } else {
                         Color.clear
                     }

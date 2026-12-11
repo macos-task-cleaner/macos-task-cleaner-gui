@@ -176,6 +176,81 @@ public final class ProcessTelemetrySampler: TelemetrySampling, @unchecked Sendab
         previousCpuSamples = previousCpuSamples.filter { activePids.contains($0.key) }
     }
 
+    // MARK: - Native macOS System Memory Pressure Sampler (Zero Subprocess)
+
+    /// Samples macOS kernel memory pressure level (`kern.memorystatus_vm_pressure_level`),
+    /// system-wide memory free percentage (`kern.memorystatus_level`), VM page breakdown
+    /// (`host_statistics64`), and swap usage (`vm.swapusage`).
+    public func sampleSystemMemory() -> SystemMemorySnapshot {
+        let totalBytes = ProcessInfo.processInfo.physicalMemory
+        let pageSize = UInt64(vm_kernel_page_size)
+
+        var appBytes: UInt64 = 0
+        var wiredBytes: UInt64 = 0
+        var compressedBytes: UInt64 = 0
+
+        var vmStats = vm_statistics64()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
+        )
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
+
+        let vmResult = withUnsafeMutablePointer(to: &vmStats) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics64(hostPort, HOST_VM_INFO64, intPtr, &count)
+            }
+        }
+
+        if vmResult == KERN_SUCCESS {
+            let internalPages = UInt64(vmStats.internal_page_count)
+            let purgeablePages = UInt64(vmStats.purgeable_count)
+            let appPages = internalPages >= purgeablePages ? (internalPages - purgeablePages) : 0
+            appBytes = appPages &* pageSize
+            wiredBytes = UInt64(vmStats.wire_count) &* pageSize
+            compressedBytes = UInt64(vmStats.compressor_page_count) &* pageSize
+        }
+
+        var swapUsedBytes: UInt64 = 0
+        var swapUsage = xsw_usage()
+        var swapSize = MemoryLayout<xsw_usage>.stride
+        if sysctlbyname("vm.swapusage", &swapUsage, &swapSize, nil, 0) == 0 {
+            swapUsedBytes = swapUsage.xsu_used
+        }
+
+        let rawPressureLevel = readSysctlInt32("kern.memorystatus_vm_pressure_level") ?? 1
+        let pressureLevel = MemoryPressureLevel.fromKernelLevel(rawPressureLevel)
+
+        let freePercent: Int
+        if let kernelFreeLevel = readSysctlInt32("kern.memorystatus_level") {
+            freePercent = Int(kernelFreeLevel)
+        } else if totalBytes > 0 {
+            let used = min(totalBytes, appBytes &+ wiredBytes &+ compressedBytes)
+            freePercent = Int(((Double(totalBytes - used) / Double(totalBytes)) * 100.0).rounded())
+        } else {
+            freePercent = 100
+        }
+
+        return SystemMemorySnapshot(
+            pressureLevel: pressureLevel,
+            freePercent: freePercent,
+            totalBytes: totalBytes,
+            appBytes: appBytes,
+            wiredBytes: wiredBytes,
+            compressedBytes: compressedBytes,
+            swapUsedBytes: swapUsedBytes
+        )
+    }
+
+    private func readSysctlInt32(_ name: String) -> Int32? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.stride
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else {
+            return nil
+        }
+        return value
+    }
+
     // MARK: - Formatting Facade (delegates to TaskCleanerCore TelemetryCalculator)
 
     public static func formatMemory(_ bytes: UInt64?) -> String {

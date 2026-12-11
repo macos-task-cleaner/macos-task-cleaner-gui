@@ -8,6 +8,7 @@ import TaskCleanerCore
 @MainActor
 public final class TaskCleanerViewModel: ObservableObject {
     @Published public private(set) var summary: DryRunSummary?
+    @Published public private(set) var memorySnapshot: SystemMemorySnapshot?
     @Published public private(set) var sortedTargets: [TargetAppEntry] = []
     @Published public private(set) var sortedProtected: [ProtectedAppEntry] = []
     @Published public private(set) var isRefreshing: Bool = false
@@ -87,6 +88,7 @@ public final class TaskCleanerViewModel: ObservableObject {
         self.showDetailedMetrics = preferences.showDetailedMetrics
         self.showAppIdentifier = preferences.showAppIdentifier
         self.showSortButton = preferences.showSortButton
+        self.memorySnapshot = telemetry.sampleSystemMemory()
 
         setupMenuTrackingObservers()
         refreshCliStatus(force: true)
@@ -133,12 +135,16 @@ public final class TaskCleanerViewModel: ObservableObject {
                 }
             }
 
-            let summaryResult = await Task.detached(priority: .userInitiated) {
-                bridge.fetchSummaryResult()
+            let (summaryResult, latestMemory) = await Task.detached(priority: .userInitiated) {
+                (bridge.fetchSummaryResult(), telemetry.sampleSystemMemory())
             }.value
 
             guard !Task.isCancelled, generation == self.refreshGeneration, !self.isMenuTracking else {
                 return
+            }
+
+            if self.memorySnapshot != latestMemory {
+                self.memorySnapshot = latestMemory
             }
 
             switch summaryResult {

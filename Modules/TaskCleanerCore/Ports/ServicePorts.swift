@@ -96,6 +96,7 @@ public protocol MTCBridgeServing: Sendable {
 /// Port for sampling aggregated process telemetry across foreground apps and subprocess trees.
 public protocol TelemetrySampling: Sendable {
     func sampleBatch(apps: [ForegroundAppDescriptor]) -> [Int32: AppTelemetry]
+    func sampleSystemMemory() -> SystemMemorySnapshot
     func pruneExitedProcesses(activePids: Set<Int32>)
 }
 

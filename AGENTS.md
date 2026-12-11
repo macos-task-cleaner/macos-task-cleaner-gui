@@ -141,6 +141,13 @@ This document defines the architectural conventions, engineering rules, and hard
   * Escape all AppleScript/shell inputs via `ShellAndScriptEscaping`, inspect shell profiles for the exact target directory (ignoring comments), and always invalidate `MTCBridge` binary cache after symlink install/uninstall.
   * Always conform `ShortcutRecorderWindowController` to `NSWindowDelegate` and stop local `NSEvent` monitors in `windowWillClose`.
 
+### L. Native macOS Memory Pressure Bar & Frosted White Controls
+* **Design**:
+  * `ActionSummaryCardView` displays a compact macOS-native memory pressure bar (`kern.memorystatus_vm_pressure_level` + `100 - kern.memorystatus_level` + `host_statistics64` + `vm.swapusage`, zero subprocess overhead) alongside a unified `26pt` frosted-white split clean button (`xmark` + `0.5pt` divider + `20pt` mode chevron `Menu`).
+  * Both the clean split button and `SegmentedTabBarView` selected pill share the same frosted-white glass palette (adapting to Dark and Light `colorScheme`) for visual cohesion inside the vibrancy popover.
+  * Because the compact memory pressure card saves `36pt` vertically, `TaskCleanerMenuView.computeListHeight` uses a `266.0pt` baseline to maintain the rigid `460pt` popover height.
+  * When `mach_host_self()` is called in `ProcessTelemetrySampler.sampleSystemMemory()`, always release the port send right with `defer { mach_port_deallocate(mach_task_self_, hostPort) }` to avoid Mach port leaks during 2-second polling.
+
 ---
 
 ## 4. Build & Verification Tiering (CRITICAL EFFICIENCY RULE)
